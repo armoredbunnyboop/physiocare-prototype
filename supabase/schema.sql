@@ -2356,3 +2356,28 @@ begin
   end if;
 end $$;
 
+-- ---------------------------------------------------------------------
+-- 15. Backend (service_role) privileges
+-- ---------------------------------------------------------------------
+-- The secret / service_role key is only ever used from a trusted server
+-- (for example supabase/seed-demo-users.mjs) and is never exposed to the
+-- browser. Some projects do not grant service_role table privileges by
+-- default, so grant them explicitly here (it still bypasses RLS). anon and
+-- authenticated are untouched: they keep the read-only, scoped access above.
+do $$
+begin
+  if exists (select 1 from pg_roles where rolname = 'service_role') then
+    grant usage on schema public to service_role;
+    grant all privileges on all tables in schema public to service_role;
+    grant all privileges on all sequences in schema public to service_role;
+    grant execute on all functions in schema public to service_role;
+    if exists (select 1 from pg_roles where rolname = 'service_role' and not rolbypassrls) then
+      begin
+        execute 'alter role service_role bypassrls';
+      exception when others then
+        raise notice 'service_role bypassrls not changed: %', sqlerrm;
+      end;
+    end if;
+  end if;
+end $$;
+

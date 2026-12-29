@@ -151,8 +151,9 @@ Internal helpers (`free_for`, `used_at`, `sched_for`, `conflict_for_day`, `expir
 
 ## Common questions
 
-- **"The schema is not installed yet"** when running the seed script -> run `supabase/schema.sql` in the SQL Editor first.
+- **"The schema is not installed yet"** when running the seed script -> run `supabase/schema.sql` in the SQL Editor first (in the `vmmdfqcwibdciuvjzour` project).
 - **"Supabase rejected the service key (401)"** -> you copied the publishable key or a truncated key; copy the secret key from Project Settings -> API Keys.
+- **"permission denied for table clinic_settings (403)"** -> the secret key is fine, but `service_role` has no table privileges in your project. Re-run the "Backend (service_role) privileges" block at the end of `schema.sql` in the SQL Editor (or re-run the whole `schema.sql`, it is safe), then run the seed script again. Never paste the secret key into chat, an issue, or `index.html`: if it leaks, revoke it under Project Settings -> API Keys and create a new secret key.
 - **Re-running `schema.sql`** is safe: tables use `IF NOT EXISTS`, functions use `CREATE OR REPLACE`, policies/triggers are recreated, seed inserts use `ON CONFLICT DO NOTHING` (or skip existing ids). Your edited settings, bookings and plans are kept.
 - **Starting from a clean demo** -> in SQL Editor run `truncate public.notifications, public.exercise_reports, public.exercise_completions, public.patient_exercises, public.appointments, public.consents, public.schedule_overrides, public.videos, public.services, public.patients, public.staff restart identity cascade; delete from public.clinic_settings; delete from public.profiles;` and then re-run `schema.sql`. Auth users stay; the seed script relinks them. (Delete test users under Authentication -> Users if you want a full reset.)
 - **Sign-up:** self-registration through Supabase Auth (e-mail + password + `full_name`, `phone`, `consent` in user metadata) creates the patient row automatically. The current `index.html` is still the offline prototype and does not call these RPCs yet - the cloud wiring (sign-in with Supabase Auth, RPC calls, snapshot refresh) is the next step.

@@ -76,7 +76,13 @@ const patientAccounts = [
 
 const accounts = [...staffAccounts, ...patientAccounts];
 
-const headers = { apikey: key, Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' };
+// New-style secret keys work both as `apikey` and as a bearer token; if a
+// project rejects the bearer form, fall back to sending `apikey` only.
+const headerModes = [
+  { apikey: key, Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+  { apikey: key, 'Content-Type': 'application/json' }
+];
+let headers = headerModes[0];
 
 async function api(method, path, body, extraHeaders) {
   const res = await fetch(url + path, {
@@ -138,11 +144,26 @@ async function main() {
   console.log('PhysioCare demo seed -> ' + url);
 
   // 1. Confirm the schema is installed and the key can read it.
-  const probe = await api('GET', '/rest/v1/clinic_settings?id=eq.1&select=id,clinic_name');
+  let probe = await api('GET', '/rest/v1/clinic_settings?id=eq.1&select=id,clinic_name');
+  if (!probe.ok && headerModes.length > 1 && (probe.status === 401 || probe.status === 403)) {
+    const saved = headers;
+    headers = headerModes[1];
+    const retry = await api('GET', '/rest/v1/clinic_settings?id=eq.1&select=id,clinic_name');
+    if (retry.ok) probe = retry;
+    else headers = saved;
+  }
   if (!probe.ok) {
-    if (probe.status === 401 || probe.status === 403) fail('Supabase rejected the service key (' + describeError(probe) + ').');
+    const detail = describeError(probe);
     if (probe.status === 404) fail('The schema is not installed yet. Paste supabase/schema.sql in the Supabase SQL Editor, run it, then run this script again.');
-    fail('Could not read clinic_settings: ' + describeError(probe));
+    if (/permission denied for table|42501/i.test(detail)) {
+      fail('The service key was accepted, but service_role has no privileges on the PhysioCare tables (' + detail + ').\n' +
+        'Fix: open the Supabase SQL Editor and run the "Backend (service_role) privileges" block at the end of supabase/schema.sql\n' +
+        '(or simply re-run the whole schema.sql - it is safe to re-run), then run this script again.');
+    }
+    if (probe.status === 401 || probe.status === 403) {
+      fail('Supabase rejected the service key (' + detail + '). Copy the secret key from Project Settings -> API Keys (not the publishable key).');
+    }
+    fail('Could not read clinic_settings: ' + detail);
   }
   const clinicName = Array.isArray(probe.data) && probe.data[0] ? probe.data[0].clinic_name : '(unknown)';
   console.log('Schema found. Clinic: ' + clinicName);
