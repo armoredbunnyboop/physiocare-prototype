@@ -334,6 +334,14 @@ $$;
 -- trusted seed script (staff + seeded demo patients); they are linked by that
 -- script and skipped here. app_metadata can only be set with the service_role
 -- key, never by a browser signing up.
+--
+-- Note: Supabase Auth (GoTrue) writes app_metadata with a follow-up UPDATE,
+-- not in the INSERT, so the flag is NOT visible on INSERT for accounts
+-- created through the Admin API. Those accounts always use an e-mail that
+-- already exists in staff / patients (the seeded demo rows); the checks
+-- below skip them instead of hitting the unique e-mail index. A normal
+-- self-sign-up is never auto-linked to an existing clinic record, even if
+-- the e-mail matches (that would let anyone claim someone else's chart).
 
 create or replace function public.handle_new_user()
 returns trigger language plpgsql security definer set search_path = public, pg_temp as $$
@@ -343,8 +351,20 @@ declare
   v_consent boolean;
   v_therapist text;
   v_pid text;
+  v_email text := lower(trim(coalesce(new.email, '')));
 begin
   if coalesce((new.raw_app_meta_data->>'physiocare_provisioned')::boolean, false) then
+    return new;
+  end if;
+
+  if exists (select 1 from public.profiles where id = new.id) then
+    return new;
+  end if;
+
+  if v_email <> '' and (
+       exists (select 1 from public.staff where lower(email) = v_email)
+       or exists (select 1 from public.patients where lower(email) = v_email)
+     ) then
     return new;
   end if;
 

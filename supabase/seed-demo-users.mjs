@@ -121,9 +121,21 @@ async function listAuthUsers() {
   return all;
 }
 
+const seededIdsByTable = {
+  staff: staffAccounts.map(a => a.rowId).join(','),
+  patients: patientAccounts.map(a => a.rowId).join(',')
+};
+
 async function linkRow(account, userId) {
   const { table, rowId } = account;
-  // If this auth user was previously linked to a different row, release it first.
+  // Remove stray rows in either table that this auth user may have been
+  // linked to (for example by an older version of the sign-up trigger).
+  // Seeded demo rows are never touched.
+  for (const t of ['staff', 'patients']) {
+    const del = await api('DELETE', `/rest/v1/${t}?user_id=eq.${userId}&id=not.in.(${seededIdsByTable[t]})`, undefined, { Prefer: 'return=representation' });
+    if (!del.ok) fail(`Could not clean up stray ${t} rows for ${account.email}: ${describeError(del)}`);
+  }
+  // If this auth user was previously linked to a different seeded row, release it.
   const clear = await api('PATCH', `/rest/v1/${table}?user_id=eq.${userId}&id=neq.${rowId}`, { user_id: null });
   if (!clear.ok) fail(`Could not release an old ${table} link for ${account.email}: ${describeError(clear)}`);
   const upd = await api('PATCH', `/rest/v1/${table}?id=eq.${rowId}`, { user_id: userId }, { Prefer: 'return=representation' });
@@ -131,7 +143,7 @@ async function linkRow(account, userId) {
   if (!Array.isArray(upd.data) || upd.data.length !== 1) {
     fail(`Seeded row ${table}.${rowId} was not found. Run supabase/schema.sql first (and do not delete the demo rows).`);
   }
-  const profile = { id: userId, role: account.role, email: account.email };
+  const profile = { id: userId, role: account.role, email: account.email, staff_id: null, patient_id: null };
   if (table === 'staff') profile.staff_id = rowId; else profile.patient_id = rowId;
   const up = await api('POST', '/rest/v1/profiles?on_conflict=id', [profile], { Prefer: 'resolution=merge-duplicates,return=representation' });
   if (!up.ok) fail(`Could not upsert the profile for ${account.email}: ${describeError(up)}`);
