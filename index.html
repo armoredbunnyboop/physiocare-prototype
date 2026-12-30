@@ -3583,6 +3583,942 @@ window.App = App;
 document.addEventListener('DOMContentLoaded', App.init);
 if (document.readyState !== 'loading') App.init();
 
+
+/* =====================================================================
+   Cloud mode (Supabase) - live clinic backend with offline fallback
+   =====================================================================
+   Everything above this block works entirely in this browser (localStorage).
+   When the clinic backend is reachable, this layer takes over:
+     - sign-in / sign-up through Supabase Auth (email + password)
+     - reads come from get_clinic_state()
+     - writes go through SECURITY DEFINER RPCs, then the snapshot is reloaded
+   If the backend cannot be reached (offline, or opened with ?local=1) the app
+   simply keeps running in local demo mode, exactly as before.
+   Only the publishable (anon) key lives here - never a service_role / secret key. */
+const PC_SUPABASE = {
+  url: 'https://vmmdfqcwibdciuvjzour.supabase.co',
+  key: 'sb_publishable_zSeNkFB2a9kzL4zYRcnnNA_UM7BPWXd'
+};
+const PCC_TOKEN_KEY = 'physiocare-cloud-session-v1';
+const PCCloud = {
+  configured: false, booted: false, active: false, phase: 'local',
+  token: null, me: null, bootstrap: null, demoAccounts: [], lastStateJson: '', pollTimer: null
+};
+let pccBusy = false;
+
+/* keep references to the original, local-only implementation */
+const PCC_ORIG = {
+  render: render, saveDb: saveDb, saveSession: saveSession, runAutomations: runAutomations,
+  loginHtml: loginHtml, patientProfile: patientProfile, staffSettings: staffSettings, modalHtmlFor: modalHtmlFor,
+  handleChange: handleChange, approveAppt: approveAppt,
+  App: {
+    authSubmit: App.authSubmit, saveProfile: App.saveProfile, saveSchedule: App.saveSchedule,
+    savePatientNotes: App.savePatientNotes, saveClinic: App.saveClinic, saveRules: App.saveRules,
+    saveReminders: App.saveReminders, modalSubmit: App.modalSubmit
+  },
+  ACTIONS: Object.assign({}, ACTIONS)
+};
+
+try {
+  const loc = String((window.location && (window.location.search || '')) + ((window.location && window.location.hash) || ''));
+  PCCloud.configured = !!(PC_SUPABASE.url && PC_SUPABASE.key && typeof fetch === 'function' && !/[?&#]local(=1)?(&|#|$)/.test(loc));
+} catch (e) { PCCloud.configured = false; }
+PCCloud.phase = PCCloud.configured ? 'boot' : 'local';
+
+/* While booting (or once cloud mode is active) the local storage layer is paused.
+   The original App.init still runs first on DOMContentLoaded; its render/save are
+   no-ops during boot, then pccBoot decides between cloud and local mode. */
+render = function (opts) { if (PCCloud.phase === 'boot') return; return PCC_ORIG.render(opts); };
+saveDb = function () { if (PCCloud.phase !== 'local') return; return PCC_ORIG.saveDb(); };
+saveSession = function (s) { if (PCCloud.phase !== 'local') return; return PCC_ORIG.saveSession(s); };
+runAutomations = function () { if (PCCloud.phase !== 'local') return false; return PCC_ORIG.runAutomations(); };
+
+/* ---------- cloud-aware view patches ---------- */
+loginHtml = function () {
+  let html = PCC_ORIG.loginHtml();
+  if (!PCCloud.active) return html;
+  html = html.replace('<span class="pill">Clickable prototype</span>', '<span class="pill">Secure clinic cloud</span>');
+  html = html.replace('Demo data stays in this browser', 'Your data is stored securely in the clinic cloud');
+  const info = UI.auth && UI.auth.info;
+  const note = info ? `<div class="notice info" style="margin-bottom:14px">${icon('info')}<div>${esc(info)}</div></div>` : '';
+  html = html.replace('<form class="auth-form"', note + '<form class="auth-form"');
+  if (UI.auth.mode !== 'signin') html = html.replace('<button class="btn primary lg block" type="submit">', '<p class="tiny muted" style="margin-top:-2px">We will email you a confirmation link before your first sign-in.</p><button class="btn primary lg block" type="submit">');
+  if (UI.authBusy) html = html.replace('<button class="btn primary lg block" type="submit">', '<button class="btn primary lg block" type="submit" disabled>');
+  return html;
+};
+
+patientProfile = function () {
+  let html = PCC_ORIG.patientProfile();
+  if (!PCCloud.active) return html;
+  const u = sessionUser(); if (!u) return html;
+  html = html.replace(/<input class="input" id="pfEmail"[^>]*>/, () => `<input class="input" id="pfEmail" type="email" value="${esc(u.email || '')}" disabled><span class="hint">This is your sign-in email. Contact the clinic to change it.</span>`);
+  return html;
+};
+
+staffSettings = function () {
+  let html = PCC_ORIG.staffSettings();
+  if (!PCCloud.active) return html;
+  /* the demo clock / reset card only exists for the offline demo */
+  const marker = html.indexOf('Demo clock &amp; data');
+  if (marker >= 0) {
+    const start = html.lastIndexOf('<section class="card pad">', marker);
+    const end = html.indexOf('</section>', marker);
+    if (start >= 0 && end >= 0) html = html.slice(0, start) + html.slice(end + '</section>'.length);
+  }
+  html = html.replace('30 minutes (fixed in this prototype)', '30 minutes (fixed slot length)');
+  html = html.replace('Delivery channels (simulated in this prototype)', 'Delivery channels');
+  html = html.replace('Email and SMS are simulated — no real messages leave the browser.', 'Email and SMS are recorded on each reminder; external delivery is not connected yet.');
+  html = html.replace('Next automatic check runs within 30 seconds.', 'Reminders are logged automatically as appointments are booked, approved or updated.');
+  return html;
+};
+
+modalHtmlFor = function (m) {
+  const html = PCC_ORIG.modalHtmlFor(m);
+  if (!PCCloud.active || !m || m.type !== 'privacy') return html;
+  return html.replace("In this prototype.</b> Everything you enter is stored only in this browser (localStorage). Nothing is sent to a server or to other people.", "In this service.</b> Your record is stored in the clinic's secure cloud database and is visible only to you, your assigned therapist and authorized clinic staff.");
+};
+
+/* ---------- low-level HTTP / auth ---------- */
+function pccStoreToken(d) {
+  if (!d || !d.access_token) {
+    PCCloud.token = null;
+    try { localStorage.removeItem(PCC_TOKEN_KEY); } catch (e) {}
+    return;
+  }
+  PCCloud.token = {
+    access_token: d.access_token,
+    refresh_token: d.refresh_token || (PCCloud.token && PCCloud.token.refresh_token) || '',
+    expires_at: d.expires_at || (Math.floor(Date.now() / 1000) + (d.expires_in || 3600))
+  };
+  try { localStorage.setItem(PCC_TOKEN_KEY, JSON.stringify(PCCloud.token)); } catch (e) {}
+}
+function pccReadToken() {
+  try { const t = JSON.parse(localStorage.getItem(PCC_TOKEN_KEY) || 'null'); return t && t.refresh_token ? t : null; } catch (e) { return null; }
+}
+async function pccHttp(path, opts) {
+  try { return await fetch(PC_SUPABASE.url + path, opts); }
+  catch (e) { const err = new Error('Network error - check your internet connection and try again.'); err.network = true; throw err; }
+}
+async function pccRefreshToken() {
+  const t = PCCloud.token || pccReadToken(); if (!t || !t.refresh_token) return false;
+  const r = await pccHttp('/auth/v1/token?grant_type=refresh_token', { method: 'POST', headers: { apikey: PC_SUPABASE.key, 'Content-Type': 'application/json' }, body: JSON.stringify({ refresh_token: t.refresh_token }) });
+  if (!r.ok) return false;
+  const d = await r.json().catch(() => null); if (!d || !d.access_token) return false;
+  PCCloud.token = t; pccStoreToken(d); return true;
+}
+async function pccLogoutRequest() {
+  const t = PCCloud.token; if (!t || !t.access_token) return;
+  try { await pccHttp('/auth/v1/logout', { method: 'POST', headers: { apikey: PC_SUPABASE.key, Authorization: 'Bearer ' + t.access_token } }); } catch (e) {}
+}
+function pccSilent(msg) { const e = new Error(msg); e.silent = true; return e; }
+async function pccRpcRaw(name, body) {
+  return pccHttp('/rest/v1/rpc/' + name, {
+    method: 'POST',
+    headers: { apikey: PC_SUPABASE.key, Authorization: 'Bearer ' + (PCCloud.token && PCCloud.token.access_token), 'Content-Type': 'application/json' },
+    body: JSON.stringify(body || {})
+  });
+}
+async function pcRpc(name, body) {
+  if (!PCCloud.token || !PCCloud.token.access_token) throw pccSilent('You are not signed in.');
+  if (PCCloud.token.expires_at && (Date.now() / 1000) > PCCloud.token.expires_at - 30) {
+    const ok = await pccRefreshToken();
+    if (!ok) { pccSessionExpired(); throw pccSilent('Your session has expired. Please sign in again.'); }
+  }
+  let r = await pccRpcRaw(name, body);
+  if (r.status === 401) {
+    const ok = await pccRefreshToken();
+    if (!ok) { pccSessionExpired(); throw pccSilent('Your session has expired. Please sign in again.'); }
+    r = await pccRpcRaw(name, body);
+    if (r.status === 401) { pccSessionExpired(); throw pccSilent('Your session has expired. Please sign in again.'); }
+  }
+  const text = await r.text(); let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch (e) { data = text; }
+  if (!r.ok) {
+    const m = (data && typeof data === 'object' && (data.message || data.msg || data.error_description)) || (typeof data === 'string' && data) || ('Request failed (' + r.status + ').');
+    const err = new Error(m); err.status = r.status; err.code = data && data.code;
+    if (r.status === 401) { pccSessionExpired(); err.silent = true; }
+    throw err;
+  }
+  return data;
+}
+function pccAuthError(status, d) {
+  d = d || {};
+  const code = String(d.error_code || d.code || ''); const msg = String(d.msg || d.message || d.error_description || d.error || '');
+  if (code === 'invalid_credentials' || code === 'invalid_grant' || /invalid login credentials/i.test(msg)) return new Error('Email or password is incorrect. Check your details or use a one-click demo account below.');
+  if (code === 'email_not_confirmed' || /email not confirmed/i.test(msg)) return new Error('Please confirm your email address first - open the link we emailed you, then sign in.');
+  if (status === 429 || code === 'over_request_rate_limit' || /rate limit/i.test(msg)) return new Error('Too many attempts. Please wait a minute and try again.');
+  if (code === 'user_already_exists' || code === 'email_exists' || /already been registered/i.test(msg)) return new Error('An account with this email already exists. Sign in instead.');
+  if (code === 'weak_password' || /password should be/i.test(msg)) return new Error('Choose a password with at least 6 characters.');
+  if (code === 'signup_disabled' || /signups not allowed/i.test(msg)) return new Error('New sign-ups are currently disabled for this clinic.');
+  return new Error(msg || 'Something went wrong. Please try again.');
+}
+
+/* ---------- state handling ---------- */
+function pccPublicDb(b) {
+  return {
+    meta: { version: DB_VERSION, createdAt: Date.now(), offsetMs: 0 },
+    settings: {
+      clinicName: (b && b.clinicName) || 'PhysioCare Clinic', tagline: (b && b.tagline) || 'Physical therapy & home rehabilitation',
+      address: '', phone: '', email: '', open: '08:00', close: '17:00', beds: 3, holdMinutes: HOLD_DEFAULT,
+      reminders: { dayBefore: true, dayBeforeTime: '17:00', sameDay: true, sameDayTime: '07:00', email: true, sms: false }
+    },
+    staff: [], patients: [], services: [], videos: [], appointments: [], patientExercises: [], schedules: {}, notifications: [], activity: []
+  };
+}
+function pccSetPublicDb(b) { db = pccPublicDb(b); PCCloud.lastStateJson = ''; PCCloud.me = null; }
+function pccApplyState(st) {
+  if (!st || !st.settings) throw new Error('Unexpected response from the clinic server.');
+  db = {
+    meta: Object.assign({ version: DB_VERSION, createdAt: Date.now(), offsetMs: 0 }, st.meta || {}),
+    settings: st.settings,
+    staff: st.staff || [], patients: st.patients || [], services: st.services || [], videos: st.videos || [],
+    appointments: st.appointments || [], patientExercises: st.patientExercises || [],
+    schedules: st.schedules || {}, notifications: st.notifications || [], activity: st.activity || []
+  };
+  PCCloud.lastStateJson = JSON.stringify(st);
+  PCCloud.me = st.me || null;
+}
+async function pcReload() {
+  const st = await pcRpc('get_clinic_state');
+  pccApplyState(st);
+  return st;
+}
+async function pccCall(name, body) {
+  try { const data = await pcRpc(name, body); return { ok: true, data }; }
+  catch (err) {
+    if (err && err.silent) return { ok: false, silent: true, err };
+    try { await pcReload(); }
+    catch (e) { if (e && e.silent) return { ok: false, silent: true, err: e }; }
+    return { ok: false, err };
+  }
+}
+function pccRun(task) {
+  if (pccBusy) return;
+  pccBusy = true;
+  Promise.resolve().then(task)
+    .catch(err => { if (err && err.silent) return; toast((err && err.message) || 'Something went wrong. Please try again.', 'danger'); })
+    .then(() => { pccBusy = false; }, () => { pccBusy = false; });
+}
+function pccSessionExpired() {
+  pccStoreToken(null);
+  UI.session = null; UI.modal = null; UI.notifOpen = false; UI.sidebarOpen = false; UI.patientId = null; UI.page = 'dashboard';
+  UI.auth = { mode: 'signin', role: 'patient', error: 'Your session has expired. Please sign in again.', info: '' };
+  UI.authBusy = false;
+  pccSetPublicDb(PCCloud.bootstrap);
+  render({ preserveScroll: false });
+}
+function pccSignOutLocal(message, tone, keepAuthError) {
+  const email = ''; void email;
+  const pccT = PCCloud.token;
+  pccStoreToken(null);
+  if (pccT) { PCCloud.token = pccT; pccLogoutRequest(); PCCloud.token = null; }
+  UI.session = null; UI.modal = null; UI.notifOpen = false; UI.sidebarOpen = false; UI.patientId = null; UI.page = 'dashboard';
+  UI.booking = { date: null, serviceId: null, cal: null, consent: false, dayCal: null };
+  UI.apptTab = 'upcoming'; UI.staffCal = { y: 0, m: 0, date: null }; UI._calInit = false; UI.schedMsg = null;
+  UI.apptFilter = { status: 'All', q: '', when: 'all' }; UI.patientQ = ''; UI.exTab = 'plans'; UI.exFilter = 'active';
+  UI.profileMsg = null; UI.reportDrafts = {}; UI.authBusy = false;
+  UI.auth = { mode: 'signin', role: 'patient', error: keepAuthError || '', info: '' };
+  pccSetPublicDb(PCCloud.bootstrap);
+  render({ preserveScroll: false });
+  if (message) toast(message, tone || 'info');
+}
+
+/* ---------- boot ---------- */
+function pccSplash(text) {
+  const root = document.getElementById('app'); if (!root) return;
+  root.innerHTML = `<div style="min-height:100vh;display:grid;place-items:center;padding:24px"><div style="text-align:center;max-width:340px"><span class="brand-mark" style="margin:0 auto 14px;display:inline-flex">${icon('activity')}</span><div style="font-weight:800;font-size:1.25rem;color:var(--ink)">PhysioCare</div><p class="small muted" style="margin-top:6px">${esc(text)}</p></div></div>`;
+}
+async function pccBootstrapFetch() {
+  const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = ctl ? setTimeout(() => ctl.abort(), 6000) : null;
+  try {
+    const r = await fetch(PC_SUPABASE.url + '/rest/v1/rpc/public_bootstrap', {
+      method: 'POST', headers: { apikey: PC_SUPABASE.key, Authorization: 'Bearer ' + PC_SUPABASE.key, 'Content-Type': 'application/json' },
+      body: '{}', signal: ctl ? ctl.signal : undefined
+    });
+    if (!r.ok) return null;
+    return await r.json();
+  } catch (e) { return null; } finally { if (timer) clearTimeout(timer); }
+}
+async function pccBoot() {
+  if (PCCloud.booted) return; PCCloud.booted = true;
+  if (PCCloud.phase !== 'boot') return;
+  pccSplash('Connecting to your clinic…');
+  const b = await pccBootstrapFetch();
+  if (!b || !b.cloudReady) {
+    /* offline or backend not initialised: run the local, self-contained demo */
+    PCCloud.phase = 'local'; PCCloud.active = false;
+    if (!loadDb()) PCC_ORIG.saveDb();
+    try { if (PCC_ORIG.runAutomations()) PCC_ORIG.saveDb(); } catch (e) {}
+    PCC_ORIG.render({ preserveScroll: false });
+    return;
+  }
+  PCCloud.active = true; PCCloud.phase = 'cloud';
+  PCCloud.bootstrap = b; PCCloud.demoAccounts = Array.isArray(b.demoAccounts) ? b.demoAccounts : [];
+  pccSetPublicDb(b);
+  const saved = pccReadToken();
+  if (saved) {
+    PCCloud.token = saved;
+    try {
+      if (!saved.access_token || !saved.expires_at || (Date.now() / 1000) > saved.expires_at - 30) {
+        const ok = await pccRefreshToken(); if (!ok) throw pccSilent('expired');
+      }
+      await pccEnterClinic(null, true);
+      pccStartPolling();
+      return;
+    } catch (e) {
+      const why = e && e.silent ? '' : ((e && e.message) || '');
+      PCCloud.token = null; pccStoreToken(null);
+      pccSetPublicDb(b); UI.session = null; UI.authBusy = false;
+      UI.auth = { mode: 'signin', role: 'patient', error: why, info: '' };
+    }
+  }
+  UI.session = null;
+  render({ preserveScroll: false });
+  pccStartPolling();
+}
+async function pccEnterClinic(expectedKind, restoring) {
+  const st = await pcRpc('get_clinic_state');
+  pccApplyState(st);
+  const me = st.me || {};
+  const kind = me.kind === 'staff' ? 'staff' : 'patient';
+  const id = kind === 'staff' ? me.staffId : me.patientId;
+  if (!id || (kind === 'staff' ? !staffM(id) : !patient(id))) throw new Error('Your account is not linked to a clinic record yet. Please contact the clinic.');
+  if (expectedKind && expectedKind !== kind) {
+    await pccLogoutRequest();
+    pccStoreToken(null);
+    const msg = kind === 'staff' ? 'That email belongs to a staff account. Switch to Staff above and sign in.' : 'That email belongs to a patient account. Switch to Patient above and sign in.';
+    const err = new Error(msg); err.roleMismatch = true; throw err;
+  }
+  UI.auth.error = ''; UI.auth.info = ''; UI.authBusy = false;
+  void restoring;
+  App.setSession({ kind, id });
+}
+function pccStartPolling() {
+  if (PCCloud.pollTimer) return;
+  PCCloud.pollTimer = setInterval(pccPoll, 30000);
+  document.addEventListener('visibilitychange', function () { if (!document.hidden) pccPoll(); });
+}
+async function pccPoll() {
+  if (!PCCloud.active || !PCCloud.token || pccBusy || UI.authBusy || UI.modal || !UI.session) return;
+  if (document.hidden) return;
+  const ae = document.activeElement; if (ae && ['INPUT', 'TEXTAREA', 'SELECT'].includes(ae.tagName)) return;
+  try {
+    const st = await pcRpc('get_clinic_state');
+    if (JSON.stringify(st) === PCCloud.lastStateJson) return;
+    if (pccBusy || UI.modal) return;
+    pccApplyState(st);
+    if (!sessionUser()) { pccSessionExpired(); return; }
+    render(true);
+  } catch (e) {
+    if (e && e.silent) return;
+    if (e && (e.status === 401 || e.status === 403)) { pccSessionExpired(); return; }
+  }
+}
+
+/* ---------- sign in / sign up ---------- */
+async function pccAuthSubmit(pl) {
+  const a = UI.auth;
+  if (UI.authBusy) return;
+  const fail = msg => { UI.authBusy = false; const cur = UI.auth; cur.error = msg; cur.info = ''; render(); };
+  if (pl.mode === 'signin') {
+    if (!pl.email || !pl.pass) return fail('Enter both your email address and password.');
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(pl.email)) return fail('Enter a valid email address.');
+    UI.authBusy = true; a.error = ''; a.info = 'Signing in…'; render();
+    try {
+      const r = await pccHttp('/auth/v1/token?grant_type=password', { method: 'POST', headers: { apikey: PC_SUPABASE.key, 'Content-Type': 'application/json' }, body: JSON.stringify({ email: pl.email, password: pl.pass }) });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || !d.access_token) return fail(pccAuthError(r.status, d).message);
+      pccStoreToken(d);
+      try { await pccEnterClinic(pl.role === 'staff' ? 'staff' : 'patient', false); }
+      catch (e) {
+        if (!e.roleMismatch && !e.network) { pccStoreToken(null); }
+        return fail((e && e.message) || 'Sign-in failed. Please try again.');
+      }
+      UI.authBusy = false;
+      const u = sessionUser();
+      toast(`Welcome, ${pccFirstName(u ? u.name : '')}!`, 'success');
+    } catch (e) { fail((e && e.message) || 'Sign-in failed. Please try again.'); }
+    return;
+  }
+  if (pl.name.length < 2) return fail('Please enter your full name.');
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(pl.email)) return fail('Enter a valid email address.');
+  if (pl.pass.length < 6) return fail('Choose a password with at least 6 characters.');
+  if (!pl.consent) return fail('Please tick the data privacy consent to create your patient account.');
+  UI.authBusy = true; a.error = ''; a.info = 'Creating your account…'; render();
+  try {
+    const r = await pccHttp('/auth/v1/signup', { method: 'POST', headers: { apikey: PC_SUPABASE.key, 'Content-Type': 'application/json' }, body: JSON.stringify({ email: pl.email, password: pl.pass, data: { full_name: pl.name, phone: pl.phone, consent: true, role: 'patient' } }) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) return fail(pccAuthError(r.status, d).message);
+    const ses = d.session || d;
+    const tok = d.access_token || (d.session && d.session.access_token) || null;
+    if (tok) {
+      pccStoreToken({ access_token: tok, refresh_token: d.refresh_token || (ses && ses.refresh_token), expires_at: d.expires_at || (ses && ses.expires_at), expires_in: d.expires_in || (ses && ses.expires_in) });
+      try { await pccEnterClinic(null, false); } catch (e) { return fail((e && e.message) || 'Your account was created, but sign-in failed. Please sign in manually.'); }
+      UI.authBusy = false;
+      toast('Account created - welcome to PhysioCare!', 'success');
+      return;
+    }
+    UI.authBusy = false;
+    UI.auth = { mode: 'signin', role: 'patient', error: '', info: `Almost there! If ${pl.email} is new here, we sent a confirmation link to it. Open that link to confirm your account, then sign in.` };
+    render(); toast('Account created - check your email to confirm it.', 'success');
+  } catch (e) { fail((e && e.message) || 'Could not create the account. Please try again.'); }
+}
+async function pccDemoSignIn(email, role) {
+  try {
+    const r = await pccHttp('/auth/v1/token?grant_type=password', { method: 'POST', headers: { apikey: PC_SUPABASE.key, 'Content-Type': 'application/json' }, body: JSON.stringify({ email: email, password: 'demo123' }) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || !d.access_token) {
+      if (r.status === 429) return pccAuthSubmitFail('Too many attempts. Please wait a minute and try again.');
+      return pccAuthSubmitFail('The demo account could not be signed in. Make sure the demo users were seeded (seed-demo-users.mjs).');
+    }
+    pccStoreToken(d);
+    try { await pccEnterClinic(role, false); }
+    catch (e) { pccStoreToken(null); return pccAuthSubmitFail((e && e.message) || 'Sign-in failed.'); }
+    UI.authBusy = false;
+    const u = sessionUser();
+    toast(`Signed in as ${u ? u.name : 'demo user'} (demo).`, 'success');
+  } catch (e) { pccAuthSubmitFail((e && e.message) || 'Sign-in failed. Please try again.'); }
+}
+function pccAuthSubmitFail(msg) {
+  UI.authBusy = false; const a = UI.auth; a.error = msg; a.info = ''; render();
+}
+function pccFirstName(name) {
+  const first = String(name || '').trim().replace(/^Dr\.?\s+/i, '').split(/\s+/)[0];
+  return first || 'there';
+}
+
+/* ---------- overridden form handlers ---------- */
+App.authSubmit = function (e) {
+  if (!PCCloud.active) return PCC_ORIG.App.authSubmit(e);
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  const payload = {
+    mode: UI.auth.mode === 'register' ? 'register' : 'signin', role: UI.auth.role === 'staff' ? 'staff' : 'patient',
+    email: String(fd.get('email') || '').trim().toLowerCase(), pass: String(fd.get('password') || ''),
+    name: String(fd.get('name') || '').trim(), phone: String(fd.get('phone') || '').trim(), consent: fd.get('consent') === 'on'
+  };
+  void pccAuthSubmit(payload);
+  return false;
+};
+
+App.saveProfile = function (e) {
+  if (!PCCloud.active) return PCC_ORIG.App.saveProfile(e);
+  e.preventDefault(); if (!isPatient()) return false;
+  const u = sessionUser(); if (!u) return false;
+  const fd = new FormData(e.target); const name = String(fd.get('name') || '').trim();
+  if (name.length < 2) { UI.profileMsg = { tone: 'danger', text: 'Please enter your full name.' }; render(true); return false; }
+  const payload = {
+    p_name: name, p_phone: String(fd.get('phone') || '').trim(), p_dob: String(fd.get('dob') || '') || null,
+    p_sex: String(fd.get('sex') || ''), p_address: String(fd.get('address') || '').trim(), p_emergency: String(fd.get('emergency') || '').trim()
+  };
+  pccRun(async () => {
+    const r = await pccCall('save_my_profile', payload);
+    if (!r.ok) { if (!r.silent) { UI.profileMsg = { tone: 'danger', text: r.err.message }; render(true); toast(r.err.message, 'danger'); } return; }
+    await pcReload();
+    const nu = sessionUser();
+    UI.profileMsg = { tone: 'success', text: 'Your profile has been updated.' + (nu && nu.email ? ' Reminders will be sent to ' + nu.email + '.' : '') };
+    render(true); toast('Profile saved.', 'success');
+  });
+  return false;
+};
+
+App.saveSchedule = function (e) {
+  if (!PCCloud.active) return PCC_ORIG.App.saveSchedule(e);
+  e.preventDefault(); if (!isStaff()) return false;
+  const fd = new FormData(e.target); const ds = String(fd.get('date') || '');
+  if (!ds || ds < todayStr()) { UI.schedMsg = { tone: 'danger', text: 'Only today or future dates can be changed.' }; render(true); return false; }
+  const closed = fd.get('status') === 'closed'; const halfDay = closed ? '' : String(fd.get('halfDay') || '');
+  const open = String(fd.get('open') || ''); const close = String(fd.get('close') || '');
+  const onDuty = clamp(parseInt(fd.get('onDuty'), 10) || 0, 0, db.settings.beds); const reason = String(fd.get('reason') || '').trim().slice(0, 120);
+  let err = null;
+  if (!closed) {
+    if (!open || !close) err = 'Enter both an opening and a closing time.';
+    else {
+      const om = toMin(open), cm = toMin(close);
+      if (cm <= om) err = 'Closing time must be after the opening time.';
+      else if (cm - om < SLOT) err = 'Opening hours must allow at least one 30-minute slot.';
+      else if (halfDay === 'AM' && (om >= 720 || Math.min(cm, 720) - om < SLOT)) err = 'Morning-only needs an opening time before 12:00 PM that leaves at least one 30-minute slot.';
+      else if (halfDay === 'PM' && cm - Math.max(om, 780) < SLOT) err = 'Afternoon-only needs a closing time after 1:00 PM that leaves at least one 30-minute slot.';
+    }
+  }
+  if (err) { UI.schedMsg = { tone: 'danger', text: err }; render(true); toast(err, 'danger'); return false; }
+  const payload = { p_date: ds, p_closed: closed, p_half_day: halfDay, p_open: closed || !open ? null : open, p_close: closed || !close ? null : close, p_on_duty: onDuty, p_reason: reason };
+  pccRun(async () => {
+    const r = await pccCall('save_schedule_override', payload);
+    if (!r.ok) { if (!r.silent) { UI.schedMsg = { tone: 'danger', text: r.err.message }; render(true); toast(r.err.message, 'danger'); } return; }
+    await pcReload();
+    const ns = schedFor(ds);
+    UI.schedMsg = { tone: 'success', text: ns.closed ? `Saved. ${fmtDateShort(ds)} is now closed${reason ? ' (' + reason + ')' : ''} and hidden from online booking.` : `Saved. ${fmtDateShort(ds)}: ${fmtTime(ns.wOpen)} - ${fmtTime(ns.wClose)} with ${ns.cap} bed${ns.cap === 1 ? '' : 's'} per slot.` };
+    render(true); toast('Schedule saved.', 'success');
+  });
+  return false;
+};
+
+App.savePatientNotes = function (e) {
+  if (!PCCloud.active) return PCC_ORIG.App.savePatientNotes(e);
+  e.preventDefault(); const fd = new FormData(e.target); const pid = String(fd.get('patientId') || ''); const p = patient(pid);
+  if (!p) return false;
+  if (!canPrescribe(pid)) { toast("Only the patient's assigned therapist can edit clinical notes.", 'warn'); return false; }
+  const payload = { p_patient_id: pid, p_condition: String(fd.get('condition') || '').trim().slice(0, 160), p_notes: String(fd.get('notes') || '').trim().slice(0, 800) };
+  pccRun(async () => {
+    const r = await pccCall('save_clinical_notes', payload);
+    if (!r.ok) { if (!r.silent) { render(true); toast(r.err.message, 'danger'); } return; }
+    await pcReload(); render(true); toast('Treatment notes saved.', 'success');
+  });
+  return false;
+};
+
+App.saveClinic = function (e) {
+  if (!PCCloud.active) return PCC_ORIG.App.saveClinic(e);
+  e.preventDefault(); if (!isAdmin()) return false;
+  const fd = new FormData(e.target); const name = String(fd.get('clinicName') || '').trim();
+  if (name.length < 2) { toast('Enter a clinic name.', 'danger'); return false; }
+  const email = String(fd.get('email') || '').trim();
+  if (email && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) { toast('Enter a valid clinic email address.', 'danger'); return false; }
+  const payload = { p_name: name, p_address: String(fd.get('address') || '').trim(), p_phone: String(fd.get('phone') || '').trim(), p_email: email };
+  pccRun(async () => {
+    const r = await pccCall('save_clinic_settings', payload);
+    if (!r.ok) { if (!r.silent) { render(true); toast(r.err.message, 'danger'); } return; }
+    await pcReload(); render(true); toast('Clinic profile saved.', 'success');
+  });
+  return false;
+};
+
+App.saveRules = function (e) {
+  if (!PCCloud.active) return PCC_ORIG.App.saveRules(e);
+  e.preventDefault(); if (!isAdmin()) return false;
+  const fd = new FormData(e.target); const open = String(fd.get('open') || ''), close = String(fd.get('close') || '');
+  const rawBeds = String(fd.get('beds') == null ? '' : fd.get('beds')).trim(); const beds = Number(rawBeds);
+  const holdMinutes = clamp(parseInt(fd.get('holdMinutes'), 10) || HOLD_DEFAULT, 15, 480);
+  if (!open || !close || toMin(close) - toMin(open) < SLOT) { toast('Closing time must be at least 30 minutes after opening time.', 'danger'); return false; }
+  if (!/^\d+$/.test(rawBeds) || !Number.isInteger(beds) || beds < 1 || beds > 6) { toast('Treatment beds must be a whole number between 1 and 6.', 'danger'); return false; }
+  pccRun(async () => {
+    const r = await pccCall('save_scheduling_rules', { p_open: open, p_close: close, p_beds: beds, p_hold: holdMinutes });
+    if (!r.ok) { if (!r.silent) { render(true); toast(r.err.message, 'danger'); } return; }
+    await pcReload(); render(true); toast('Scheduling rules saved.', 'success');
+  });
+  return false;
+};
+
+App.saveReminders = function (e) {
+  if (!PCCloud.active) return PCC_ORIG.App.saveReminders(e);
+  e.preventDefault(); if (!isAdmin()) return false;
+  const fd = new FormData(e.target);
+  const dayBeforeTime = String(fd.get('dayBeforeTime') || ''); const sameDayTime = String(fd.get('sameDayTime') || '');
+  if (!/^\d{2}:\d{2}$/.test(dayBeforeTime) || !/^\d{2}:\d{2}$/.test(sameDayTime)) { toast('Enter valid reminder times.', 'danger'); return false; }
+  const rem = { dayBefore: fd.get('dayBefore') === 'on', dayBeforeTime, sameDay: fd.get('sameDay') === 'on', sameDayTime, email: fd.get('email') === 'on', sms: fd.get('sms') === 'on' };
+  pccRun(async () => {
+    const r = await pccCall('save_reminder_settings', { p_day_before: rem.dayBefore, p_day_before_time: dayBeforeTime, p_same_day: rem.sameDay, p_same_day_time: sameDayTime, p_email: rem.email, p_sms: rem.sms });
+    if (!r.ok) { if (!r.silent) { render(true); toast(r.err.message, 'danger'); } return; }
+    await pcReload(); render(true);
+    toast(!rem.email && !rem.sms ? 'Reminder settings saved. No email/SMS channel selected, so reminders are logged in-app only.' : 'Reminder settings saved.', 'success');
+  });
+  return false;
+};
+
+App.modalSubmit = function (e) {
+  if (!PCCloud.active) return PCC_ORIG.App.modalSubmit(e);
+  e.preventDefault(); const m = UI.modal; if (!m) return false;
+  syncModalForm(e.target);
+  const fd = new FormData(e.target);
+  if (m.type === 'walkin') {
+    const cb = e.target.querySelector('input[name="consent"]');
+    const data = {
+      date: String(fd.get('date') || ''), serviceId: String(fd.get('serviceId') || ''), patientId: String(fd.get('patientId') || ''),
+      newName: String(fd.get('newName') || '').trim(), newPhone: String(fd.get('newPhone') || '').trim(),
+      source: String(fd.get('source') || 'Walk-in'), consent: !!(cb && cb.checked)
+    };
+    pccRun(() => pccSubmitWalkin(m, data));
+    return false;
+  }
+  if (m.type === 'assign') {
+    const data = { patientId: String(fd.get('patientId') || ''), videoId: String(fd.get('videoId') || ''), instructions: String(fd.get('instructions') || '').trim(), reps: String(fd.get('reps') || '').trim(), frequency: String(fd.get('frequency') || '').trim(), notes: String(fd.get('notes') || '').trim() };
+    pccRun(() => pccSubmitAssign(m, data));
+    return false;
+  }
+  if (m.type === 'video') {
+    const data = { title: String(fd.get('title') || '').trim(), category: String(fd.get('category') || 'Lower limb'), demo: String(fd.get('demo') || 'knee'), description: String(fd.get('description') || '').trim(), instructions: String(fd.get('instructions') || '').trim(), reps: String(fd.get('reps') || '').trim(), frequency: String(fd.get('frequency') || '').trim(), rawUrl: String(fd.get('url') || '').trim() };
+    pccRun(() => pccSubmitVideo(m, data));
+    return false;
+  }
+  if (m.type === 'service') {
+    const data = { name: String(fd.get('name') || '').trim(), category: String(fd.get('category') || '').trim(), duration: parseInt(fd.get('duration'), 10), description: String(fd.get('description') || '').trim(), prep: String(fd.get('prep') || '').trim(), icon: String(fd.get('icon') || 'activity'), color: String(fd.get('color') || 'blue'), active: fd.get('active') === 'on' };
+    pccRun(() => pccSubmitService(m, data));
+    return false;
+  }
+  return false;
+};
+
+async function pccSubmitWalkin(m, data) {
+  const fail = msg => { m.error = msg; renderModal(); };
+  const svc = serviceOf(data.serviceId); const date = data.date; const t = m.form.t;
+  if (!date || date < todayStr() || date > addDays(todayStr(), 60)) return fail('Pick a valid date within the next 60 days.');
+  if (!svc || !svc.active) return fail('Choose an active service.');
+  if (t == null) return fail('Pick an available start time.');
+  if (!data.consent) return fail("Record the patient's data privacy consent before confirming the booking.");
+  if (data.patientId === '_new') { if (data.newName.length < 2) return fail("Enter the new patient's full name."); }
+  else if (!patient(data.patientId)) return fail('Choose a patient.');
+  const payload = {
+    p_patient_id: data.patientId === '_new' ? null : data.patientId,
+    p_new_name: data.patientId === '_new' ? data.newName : null, p_new_phone: data.patientId === '_new' ? data.newPhone : null,
+    p_service_id: svc.id, p_date: date, p_start: +t, p_source: data.source === 'Phone' ? 'Phone' : 'Walk-in', p_consent: true
+  };
+  const r = await pccCall('book_walkin', payload);
+  if (!r.ok) {
+    if (r.silent) return;
+    if (UI.modal === m) { m.error = r.err.message; wkEnsureTime(m); render(true); }
+    else { render(true); toast(r.err.message, 'danger'); }
+    return;
+  }
+  const created = !!(r.data && r.data.createdPatient); const newPid = r.data && r.data.patientId;
+  UI.modal = null;
+  await pcReload(); render(true);
+  const np = patient(newPid);
+  toast(`Booking confirmed for ${np ? np.name : (data.patientId === '_new' ? data.newName : 'patient')} · ${fmtDateShort(date)} at ${fmtTime(+t)}.${created ? ' New patient record created.' : ''}`, 'success');
+}
+async function pccSubmitAssign(m, data) {
+  const fail = msg => { m.error = msg; renderModal(); };
+  if (!isTherapist()) return fail('Only therapists can prescribe exercises.');
+  const p = patient(data.patientId);
+  if (!p || !canPrescribe(data.patientId)) return fail("Only this patient's assigned therapist can assign or change exercises.");
+  const v = videoOf(data.videoId);
+  if (!v) return fail('Choose an exercise video from the library.');
+  if (!data.instructions) return fail('Add instructions for the patient.');
+  if (!data.reps || !data.frequency) return fail('Set the recommended repetitions and frequency.');
+  let r;
+  if (m.mode === 'edit') {
+    const pe = db.patientExercises.find(x => x.id === m.planId); if (!pe || pe.patientId !== data.patientId) return fail('That exercise plan could not be found.');
+    r = await pccCall('update_exercise', { p_id: pe.id, p_video_id: v.id, p_instructions: data.instructions, p_reps: data.reps, p_frequency: data.frequency, p_notes: data.notes });
+  } else {
+    r = await pccCall('assign_exercise', { p_patient_id: data.patientId, p_video_id: v.id, p_instructions: data.instructions, p_reps: data.reps, p_frequency: data.frequency, p_notes: data.notes });
+  }
+  if (!r.ok) {
+    if (r.silent) return;
+    if (UI.modal === m) { m.error = r.err.message; render(true); } else { render(true); toast(r.err.message, 'danger'); }
+    return;
+  }
+  UI.modal = null; await pcReload(); render(true);
+  toast(m.mode === 'edit' ? `Exercise plan updated for ${p.name}.` : `"${v.title}" assigned to ${p.name}.`, 'success');
+}
+async function pccSubmitVideo(m, data) {
+  const fail = msg => { m.error = msg; renderModal(); };
+  if (!isTherapist()) return fail('Only therapists can manage the exercise video library.');
+  const url = safeUrl(data.rawUrl);
+  if (data.title.length < 3) return fail('Enter an exercise title.');
+  if (data.rawUrl && !url) return fail('The video link must start with http:// or https://.');
+  if (!data.instructions) return fail('Add default instructions for this exercise.');
+  if (!data.reps || !data.frequency) return fail('Add default repetitions and frequency.');
+  if (!['knee', 'shoulder', 'ankle', 'march', 'grip'].includes(data.demo)) return fail('Choose a built-in demonstration.');
+  const vid = m.mode === 'edit' ? m.videoId : null;
+  if (db.videos.some(x => x.id !== vid && x.title.toLowerCase() === data.title.toLowerCase())) return fail(m.mode === 'edit' ? 'Another video already uses that title.' : 'A video with that title already exists. Edit it instead.');
+  const r = await pccCall('save_video', { p_id: vid, p_title: data.title, p_category: data.category, p_demo: data.demo, p_description: data.description, p_instructions: data.instructions, p_reps: data.reps, p_frequency: data.frequency, p_url: url || '' });
+  if (!r.ok) {
+    if (r.silent) return;
+    if (UI.modal === m) { m.error = r.err.message; render(true); } else { render(true); toast(r.err.message, 'danger'); }
+    return;
+  }
+  const id = (r.data && r.data.id) || vid;
+  if (m.fileUrl && id) UI.blobs[id] = m.fileUrl;
+  UI.modal = null; await pcReload(); render(true);
+  toast(m.mode === 'edit' ? 'Exercise video updated.' : `"${data.title}" added to the video library.`, 'success');
+}
+async function pccSubmitService(m, data) {
+  const fail = msg => { m.error = msg; renderModal(); };
+  if (!isAdmin()) return fail('Only the clinic administrator can manage services.');
+  if (data.name.length < 3) return fail('Enter a service name.');
+  const sid = m.mode === 'edit' ? m.serviceId : null;
+  if (db.services.some(x => x.id !== sid && x.name.toLowerCase() === data.name.toLowerCase())) return fail('A service with that name already exists.');
+  if (!data.category) return fail('Enter a category.');
+  if (![30, 60, 90, 120].includes(data.duration)) return fail('Choose a valid session length.');
+  if (!data.description) return fail('Add a short description.');
+  if (!ICONS[data.icon] || !COLORS[data.color]) return fail('Choose an icon and accent colour.');
+  if (m.mode === 'edit' && !serviceOf(m.serviceId)) return fail('Service not found.');
+  const r = await pccCall('save_service', { p_id: sid, p_name: data.name, p_category: data.category, p_duration: data.duration, p_icon: data.icon, p_color: data.color, p_description: data.description, p_prep: data.prep, p_active: m.mode === 'edit' ? data.active : true });
+  if (!r.ok) {
+    if (r.silent) return;
+    if (UI.modal === m) { m.error = r.err.message; render(true); } else { render(true); toast(r.err.message, 'danger'); }
+    return;
+  }
+  UI.modal = null; await pcReload(); render(true);
+  toast(m.mode === 'edit' ? 'Service updated.' : `"${data.name}" added and open for booking.`, 'success');
+}
+
+/* ---------- overridden appointment approval (called by ACTIONS.approve) ---------- */
+approveAppt = function (id) {
+  if (!PCCloud.active) return PCC_ORIG.approveAppt(id);
+  if (!isStaff()) return;
+  pccRun(async () => {
+    const r = await pccCall('approve_appointment', { p_id: id });
+    if (!r.ok) { if (!r.silent) { render(true); toast(r.err.message, 'danger'); } return; }
+    await pcReload(); render(true);
+    const a = apptById(id), p = a ? patient(a.patientId) : null;
+    if (a && p) toast(`Approved - ${p.name}'s bed is now reserved for ${fmtDateShort(a.date)} at ${fmtTime(a.start)}. Confirmation sent.`, 'success');
+  });
+};
+
+/* ---------- overridden click actions ---------- */
+const PCC_ACTIONS = {
+  authRole(d) {
+    if (!PCCloud.active) return PCC_ORIG.ACTIONS.authRole.apply(ACTIONS, arguments);
+    UI.auth.role = d.role === 'staff' ? 'staff' : 'patient'; UI.auth.error = ''; UI.auth.info = ''; render();
+  },
+  authMode(d) {
+    if (!PCCloud.active) return PCC_ORIG.ACTIONS.authMode.apply(ACTIONS, arguments);
+    UI.auth.mode = d.mode === 'register' ? 'register' : 'signin'; UI.auth.error = ''; UI.auth.info = ''; render();
+  },
+  demoLogin(d) {
+    if (!PCCloud.active) return PCC_ORIG.ACTIONS.demoLogin.apply(ACTIONS, arguments);
+    if (UI.authBusy) return;
+    const fallback = { p1: 'ana@example.com', t1: 'maya@physiocare.demo', t2: 'leo@physiocare.demo', a1: 'admin@physiocare.demo' };
+    const acct = (PCCloud.demoAccounts || []).find(x => x.id === d.id) || null;
+    const email = (acct && acct.email) || fallback[d.id];
+    if (!email) return toast('Demo account not found.', 'warn');
+    if (acct && acct.linked === false) return toast('This demo account is not linked yet. Run seed-demo-users.mjs first.', 'warn');
+    const label = (acct && acct.name) || 'demo user';
+    UI.authBusy = true; UI.auth.error = ''; UI.auth.info = 'Signing in as ' + label + '…'; render();
+    void pccDemoSignIn(email, acct && acct.kind ? acct.kind : (d.kind === 'staff' ? 'staff' : 'patient'));
+  },
+  logout() {
+    if (!PCCloud.active) return PCC_ORIG.ACTIONS.logout.apply(ACTIONS, arguments);
+    pccSignOutLocal('You have been signed out.', 'info', '');
+  },
+  markAllRead() {
+    if (!PCCloud.active) return PCC_ORIG.ACTIONS.markAllRead.apply(ACTIONS, arguments);
+    if (!UI.session) return;
+    pccRun(async () => {
+      const r = await pccCall('mark_notifications_read', {});
+      if (!r.ok) { if (!r.silent) { render(true); toast(r.err.message, 'danger'); } return; }
+      await pcReload(); UI.notifOpen = false; render(true); toast('All notifications marked as read.', 'info');
+    });
+  },
+  book(d) {
+    if (!PCCloud.active) return PCC_ORIG.ACTIONS.book.apply(ACTIONS, arguments);
+    if (!isPatient()) return;
+    const u = sessionUser(); if (!u) return;
+    const t = parseInt(d.t, 10);
+    const svc = serviceOf(UI.booking.serviceId); const date = UI.booking.date;
+    if (!svc || !svc.active) return toast('That service is not available right now. Please pick another.', 'danger');
+    if (!UI.booking.consent) return toast('Please tick the privacy consent box before submitting a request.', 'warn');
+    if (!date || date < todayStr()) return toast('That date has already passed. Please pick a new date.', 'warn');
+    const checkSched = schedFor(date);
+    if (checkSched.closed || t < checkSched.wOpen || t + svc.duration > checkSched.wClose || isPastSlot(date, t)) return toast('That time is outside the clinic’s bookable hours. Please choose another.', 'warn');
+    if (freeFor(date, t, svc.duration) <= 0) { toast('Sorry - that slot is already full. Please choose another time.', 'danger'); render(true); return; }
+    const clash = db.appointments.some(a => a.patientId === u.id && a.date === date && isActive(a) && t < a.start + a.duration && a.start < t + svc.duration);
+    if (clash) return toast('You already have another appointment that overlaps this time. Please choose a different slot.', 'warn');
+    const pendingMine = db.appointments.filter(a => a.patientId === u.id && a.status === 'Pending' && isActive(a)).length;
+    if (pendingMine >= 3) return toast('You already have 3 pending requests. Please wait for the clinic to review them before requesting more.', 'warn');
+    pccRun(async () => {
+      const r = await pccCall('book_appointment', { p_service_id: svc.id, p_date: date, p_start: t, p_consent: true });
+      if (!r.ok) { if (!r.silent) { render(true); toast(r.err.message, 'danger'); } return; }
+      await pcReload();
+      UI.booking.consent = false; UI.apptTab = 'pending'; App.go('appointments');
+      const holdMs = db.settings.holdMinutes * 60000;
+      toast(`Request sent! Your bed is held for ${holdLabel(holdMs)} while the clinic reviews it.`, 'success');
+    });
+  },
+  confirmAttendance(d) {
+    if (!PCCloud.active) return PCC_ORIG.ACTIONS.confirmAttendance.apply(ACTIONS, arguments);
+    const a = apptById(d.id); const u = sessionUser(); if (!a || !isPatient() || a.patientId !== u.id) return;
+    if (a.status !== 'Approved' || !isActive(a)) return toast('Only approved upcoming visits can be confirmed.', 'warn');
+    pccRun(async () => {
+      const r = await pccCall('confirm_attendance', { p_id: a.id });
+      if (!r.ok) { if (!r.silent) { render(true); toast(r.err.message, 'danger'); } return; }
+      await pcReload(); render(true); toast('Thanks! Your attendance is confirmed.', 'success');
+    });
+  },
+  doCancel(d) {
+    if (!PCCloud.active) return PCC_ORIG.ACTIONS.doCancel.apply(ACTIONS, arguments);
+    const a = apptById(d.id); if (!a) return; if (!['Pending', 'Approved'].includes(a.status)) return;
+    const as = d.as === 'patient' ? 'patient' : 'staff'; const p = patient(a.patientId);
+    pccRun(async () => {
+      const r = await pccCall('cancel_appointment', { p_id: a.id, p_as: as });
+      if (!r.ok) { if (!r.silent) { render(true); toast(r.err.message, 'danger'); } return; }
+      await pcReload(); render(true);
+      if (as === 'patient') toast('Appointment cancelled. The bed has been released.', 'success');
+      else toast(`Cancelled ${p ? p.name : 'the patient'}'s ${fmtDateShort(a.date)} visit. The patient was notified.`, 'success');
+    });
+  },
+  markDone(d) {
+    if (!PCCloud.active) return PCC_ORIG.ACTIONS.markDone.apply(ACTIONS, arguments);
+    const u = sessionUser(); if (!isPatient()) return; const pe = db.patientExercises.find(x => x.id === d.pe); if (!pe || pe.patientId !== u.id || pe.status !== 'active') return;
+    const T = todayStr(); if (pe.completions.includes(T)) return;
+    pccRun(async () => {
+      const r = await pccCall('complete_exercise', { p_id: pe.id });
+      if (!r.ok) { if (!r.silent) { render(true); toast(r.err.message, 'danger'); } return; }
+      await pcReload(); render(true); toast(`Great job! "${pe.name}" is checked in for today.`, 'success');
+    });
+  },
+  sendReport(d) {
+    if (!PCCloud.active) return PCC_ORIG.ACTIONS.sendReport.apply(ACTIONS, arguments);
+    const u = sessionUser(); if (!isPatient()) return; const pe = db.patientExercises.find(x => x.id === d.pe); if (!pe || pe.patientId !== u.id || pe.status !== 'active') return;
+    const ta = document.getElementById('rep-' + pe.id); const text = (ta ? ta.value : (UI.reportDrafts[pe.id] || '')).trim();
+    if (text.length < 3) return toast('Type a short note about how the exercise felt first.', 'warn');
+    const who = staffName(pe.assignedBy);
+    pccRun(async () => {
+      const r = await pccCall('send_exercise_report', { p_id: pe.id, p_text: text.slice(0, 600) });
+      if (!r.ok) { if (!r.silent) { render(true); toast(r.err.message, 'danger'); } return; }
+      delete UI.reportDrafts[pe.id];
+      await pcReload(); render(true); toast(`Report sent to ${who}.`, 'success');
+    });
+  },
+  rsConfirm() {
+    if (!PCCloud.active) return PCC_ORIG.ACTIONS.rsConfirm.apply(ACTIONS, arguments);
+    const m = UI.modal; if (!m || m.type !== 'reschedule') return; const a = apptById(m.apptId); if (!a) return closeModal();
+    const fail = msg => { m.error = msg; renderModal(); };
+    if (m.date < todayStr()) return fail('Pick a date that is not in the past.');
+    if (m.t == null) return fail('Pick a new start time.');
+    if (m.date === a.date && m.t === a.start) return fail("That is already the appointment's current time. Pick a different slot.");
+    const as = m.as === 'patient' ? 'patient' : 'staff';
+    if (as === 'patient' && (!isPatient() || a.patientId !== sessionUser().id)) return;
+    const p = patient(a.patientId);
+    const date = m.date, t = m.t; const newTxt = `${fmtDateShort(date)} at ${fmtTime(t)}`;
+    const wasPending = as === 'staff' && a.status === 'Pending';
+    pccRun(async () => {
+      const r = await pccCall('reschedule_appointment', { p_id: a.id, p_date: date, p_start: t, p_as: as });
+      if (!r.ok) {
+        if (r.silent) return;
+        if (UI.modal === m) { m.error = r.err.message; m.t = null; render(true); } else { render(true); toast(r.err.message, 'danger'); }
+        return;
+      }
+      UI.modal = null; await pcReload(); render(true);
+      if (as === 'patient') toast(`New time requested: ${newTxt}. Your bed is held while the clinic reviews it.`, 'success');
+      else toast(wasPending ? `Request moved to ${newTxt}; it is still pending approval.` : `Rescheduled to ${newTxt}. ${p ? p.name : 'Patient'} was notified.`, 'success');
+    });
+  },
+  doReject(d) {
+    if (!PCCloud.active) return PCC_ORIG.ACTIONS.doReject.apply(ACTIONS, arguments);
+    const a = apptById(d.id); if (!a || !isStaff()) return; const p = patient(a.patientId);
+    pccRun(async () => {
+      const r = await pccCall('reject_appointment', { p_id: a.id });
+      if (!r.ok) { if (!r.silent) { render(true); toast(r.err.message, 'danger'); } return; }
+      await pcReload(); render(true); toast(`Request rejected. ${p ? p.name : 'The patient'} was notified and the bed is open again.`, 'success');
+    });
+  },
+  complete(d) {
+    if (!PCCloud.active) return PCC_ORIG.ACTIONS.complete.apply(ACTIONS, arguments);
+    const a = apptById(d.id); if (!a || !isStaff()) return; const p = patient(a.patientId);
+    pccRun(async () => {
+      const r = await pccCall('complete_appointment', { p_id: a.id });
+      if (!r.ok) { if (!r.silent) { render(true); toast(r.err.message, 'danger'); } return; }
+      await pcReload(); render(true); toast(`Marked completed for ${p ? p.name : 'the patient'}.`, 'success');
+    });
+  },
+  missed(d) {
+    if (!PCCloud.active) return PCC_ORIG.ACTIONS.missed.apply(ACTIONS, arguments);
+    const a = apptById(d.id); if (!a || !isStaff()) return; const p = patient(a.patientId);
+    pccRun(async () => {
+      const r = await pccCall('miss_appointment', { p_id: a.id });
+      if (!r.ok) { if (!r.silent) { render(true); toast(r.err.message, 'danger'); } return; }
+      await pcReload(); render(true); toast(`${p ? p.name + "'s" : 'The'} visit was marked as missed. A follow-up notice was sent.`, 'info');
+    });
+  },
+  remind(d) {
+    if (!PCCloud.active) return PCC_ORIG.ACTIONS.remind.apply(ACTIONS, arguments);
+    const a = apptById(d.id); if (!a || !isStaff() || a.status !== 'Approved') return; const p = patient(a.patientId);
+    if (timeOfDay(a.date, a.start) <= now()) return toast('This visit has already started or passed - reminders are only for upcoming visits.', 'warn');
+    const ch = channels(db.settings.reminders);
+    pccRun(async () => {
+      const r = await pccCall('send_manual_reminder', { p_id: a.id });
+      if (!r.ok) { if (!r.silent) { render(true); toast(r.err.message, 'danger'); } return; }
+      await pcReload(); render(true); toast(`Reminder sent to ${p ? p.name : 'the patient'} via ${ch}.`, 'success');
+    });
+  },
+  doResetSchedule(d) {
+    if (!PCCloud.active) return PCC_ORIG.ACTIONS.doResetSchedule.apply(ACTIONS, arguments);
+    const ds = d.date;
+    pccRun(async () => {
+      const r = await pccCall('reset_schedule_override', { p_date: ds });
+      if (!r.ok) { if (!r.silent) { UI.schedMsg = { tone: 'danger', text: r.err.message }; render(true); toast(r.err.message, 'danger'); } return; }
+      await pcReload(); UI.schedMsg = { tone: 'success', text: `${fmtDateShort(ds)} now follows the clinic default schedule.` }; render(true); toast('Schedule reset to clinic default.', 'success');
+    });
+  },
+  doArchivePlan(d) {
+    if (!PCCloud.active) return PCC_ORIG.ACTIONS.doArchivePlan.apply(ACTIONS, arguments);
+    const pe = db.patientExercises.find(x => x.id === d.id); if (!pe) return;
+    pccRun(async () => {
+      const r = await pccCall('archive_exercise', { p_id: pe.id });
+      if (!r.ok) { if (!r.silent) { render(true); toast(r.err.message, 'danger'); } return; }
+      await pcReload(); render(true); toast(`"${pe.name}" archived. The patient's active plan was updated.`, 'success');
+    });
+  },
+  doRemovePlan(d) {
+    if (!PCCloud.active) return PCC_ORIG.ACTIONS.doRemovePlan.apply(ACTIONS, arguments);
+    const pe = db.patientExercises.find(x => x.id === d.id); if (!pe || pe.status !== 'archived') return;
+    pccRun(async () => {
+      const r = await pccCall('remove_exercise', { p_id: pe.id });
+      if (!r.ok) { if (!r.silent) { render(true); toast(r.err.message, 'danger'); } return; }
+      await pcReload(); render(true); toast('Archived tutorial removed.', 'success');
+    });
+  },
+  doDeleteVideo(d) {
+    if (!PCCloud.active) return PCC_ORIG.ACTIONS.doDeleteVideo.apply(ACTIONS, arguments);
+    const v = videoOf(d.id); if (!v) return;
+    pccRun(async () => {
+      const r = await pccCall('delete_video', { p_id: v.id });
+      if (!r.ok) { if (!r.silent) { render(true); toast(r.err.message, 'danger'); } return; }
+      delete UI.blobs[v.id];
+      await pcReload(); render(true); toast('Exercise video deleted.', 'success');
+    });
+  },
+  runReminders() {
+    if (!PCCloud.active) return PCC_ORIG.ACTIONS.runReminders.apply(ACTIONS, arguments);
+    if (!isStaff()) return;
+    const before = reminderLogs().length;
+    pccRun(async () => {
+      await pcReload();
+      const n = reminderLogs().length - before;
+      render(true);
+      toast(n ? `Reminder check complete — ${n} new reminder${n === 1 ? '' : 's'} logged.` : 'Reminder check complete — no new reminders were due right now.', 'info');
+    });
+  },
+  toggleService(d) {
+    if (!PCCloud.active) return PCC_ORIG.ACTIONS.toggleService.apply(ACTIONS, arguments);
+    if (!isAdmin()) return toast('Only the clinic administrator can manage services.', 'warn');
+    const s = serviceOf(d.id); if (!s) return;
+    const next = !s.active;
+    pccRun(async () => {
+      const r = await pccCall('set_service_active', { p_id: s.id, p_active: next });
+      if (!r.ok) { if (!r.silent) { render(true); toast(r.err.message, 'danger'); } return; }
+      await pcReload(); render(true);
+      const ns = serviceOf(s.id);
+      toast(`"${s.name}" is now ${ns && ns.active ? 'active and open for booking' : 'inactive and hidden from patients'}.`, 'success');
+    });
+  },
+  skipTime() {
+    if (!PCCloud.active) return PCC_ORIG.ACTIONS.skipTime.apply(ACTIONS, arguments);
+    toast('The demo clock is only available in the offline demo.', 'info');
+  },
+  askReset() {
+    if (!PCCloud.active) return PCC_ORIG.ACTIONS.askReset.apply(ACTIONS, arguments);
+    toast('Resetting the clinic data is only available in the offline demo.', 'info');
+  },
+  doReset() {
+    if (!PCCloud.active) return PCC_ORIG.ACTIONS.doReset.apply(ACTIONS, arguments);
+    toast('Resetting the clinic data is only available in the offline demo.', 'info');
+  }
+};
+Object.assign(ACTIONS, PCC_ACTIONS);
+
+/* ---------- reassign therapist (change handler, admin only) ---------- */
+handleChange = function (name, el) {
+  if (!PCCloud.active || name !== 'reassignTherapist') return PCC_ORIG.handleChange(name, el);
+  if (!isAdmin()) return;
+  const p = patient(el.dataset.id); if (!p) return;
+  const newId = el.value; const newName = (staffM(newId) || {}).name || 'therapist';
+  pccRun(async () => {
+    const r = await pccCall('reassign_patient', { p_patient_id: p.id, p_therapist_id: newId });
+    if (!r.ok) { if (!r.silent) { render(true); toast(r.err.message, 'danger'); } return; }
+    await pcReload(); render(true);
+    const np = patient(p.id);
+    toast(`${np ? np.name : p.name} is now assigned to ${newName}. Exercise prescribing rights moved with the patient.`, 'success');
+  });
+};
+
+/* ---------- start ---------- */
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', pccBoot);
+else pccBoot();
+
 </script>
 </body>
 </html>
